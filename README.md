@@ -5,14 +5,6 @@ gradient taken from the cover like the one in Qobuz's own full-screen player. It
 wallpaper is, so every window on that display covers it, and you see it whenever the display is
 otherwise empty.
 
-## Get started
-
-Paste this into Claude Code on a Mac with the Qobuz desktop app and an external display:
-
-```text
-clone https://github.com/zululima/qobuz-cover-wall into ~/Projects/qobuz-cover-wall, read its readme and claude.md and install it
-```
-
 ## How it works
 
 - The Qobuz desktop app (8.3.0, Electron 32) does not report its playback to macOS's Now Playing,
