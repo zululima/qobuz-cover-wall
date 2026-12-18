@@ -9,7 +9,7 @@ plist=$HOME/Library/LaunchAgents/$label.plist
 domain=gui/$(id -u)
 
 mkdir -p "$here/build" "$HOME/.local/bin"
-swiftc -O -o "$here/build/qobuz-cover-wall" "$here/main.swift"
+swiftc -O -o "$here/build/qobuz-cover-wall" "$here/main.swift" "$here/video.swift"
 
 launchctl bootout "$domain/$label" 2>/dev/null || true
 # bootout returns before the old agent is gone, and a bootstrap until then fails with error 5.

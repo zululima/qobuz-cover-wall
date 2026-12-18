@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Foundation
 import ImageIO
@@ -19,6 +20,8 @@ let topSaturation: Float = 0.3
 let topLightness: ClosedRange<Float> = 0.25...0.53
 let bottomGrey: Float = 0x18
 let appleCoverSize = 3000
+// Videos are found and downloaded for this many tracks after the playing one.
+let preparedAhead = 3
 let storefront = (Locale.current.region?.identifier ?? "US").lowercased()
 
 func say(_ message: String) {
@@ -33,17 +36,20 @@ func qobuzRunning() -> Bool {
 
 // Qobuz rewrites this file on every change to its queue. While shuffle is on, currentIndex points
 // into shuffledItems instead of items, as getCurrentTrackId in Qobuz's bundle.js reads it.
-func currentTrackID() -> Int? {
+// The playing track comes first, then the ones queued after it.
+func queuedTrackIDs(ahead: Int = 0) -> [Int] {
     guard let data = FileManager.default.contents(atPath: playerFile),
         let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         let queue = (root["playqueue"] as? [String: Any])?["data"] as? [String: Any],
         let index = queue["currentIndex"] as? Int
-    else { return nil }
+    else { return [] }
     let shuffled = queue["shuffled"] as? Bool ?? false
     let items = queue[shuffled ? "shuffledItems" : "items"] as? [[String: Any]] ?? []
-    guard items.indices.contains(index) else { return nil }
-    return items[index]["trackId"] as? Int
+    guard items.indices.contains(index) else { return [] }
+    return items[index...].prefix(ahead + 1).compactMap { $0["trackId"] as? Int }
 }
+
+func currentTrackID() -> Int? { queuedTrackIDs().first }
 
 struct Album {
     let id: String
@@ -392,8 +398,7 @@ func render(_ cover: CGImage, width: Int, height: Int) -> CGImage? {
     let side = (min(w, h) * coverShare).rounded()
     let rect = CGRect(x: ((w - side) / 2).rounded(), y: ((h - side) / 2).rounded(),
                       width: side, height: side)
-    let path = CGPath(roundedRect: rect, cornerWidth: side * 0.008, cornerHeight: side * 0.008,
-                      transform: nil)
+    let path = CGPath(rect: rect, transform: nil)
     ctx.saveGState()
     ctx.setShadow(offset: CGSize(width: 0, height: -side * 0.01), blur: side * 0.05,
                   color: CGColor(gray: 0, alpha: 0.35))
@@ -427,6 +432,20 @@ final class Wall: NSObject {
     var cover: CGImage?
     var nextTry = Date.distantPast
     var lastState = ""
+    var queued = [Int]()
+    var sample: PositionSample?
+    let player = AVPlayer()
+    let videoLayer = AVPlayerLayer()
+    var videoTrack: Int?
+    var match: Match?
+    var loadAfter = Date.distantPast
+    var syncedAt = Date.distantPast
+    // Tracks whose video is still to be looked for, done one at a time, the playing one first.
+    var unprepared = Set<Int>()
+    var preparing: Int?
+    var retryAt = [Int: Date]()
+    var settled = Set<Int>()
+    let videoQueue = DispatchQueue(label: "qobuz-cover-wall.videos", qos: .utility)
 
     override init() {
         window = NSWindow(
@@ -443,10 +462,24 @@ final class Wall: NSObject {
         view.wantsLayer = true
         view.layer!.contentsGravity = .resize
         window.contentView = view
+        player.isMuted = true
+        player.automaticallyWaitsToMinimizeStalling = false
+        player.preventsDisplaySleepDuringVideoPlayback = false
+        player.allowsExternalPlayback = false
+        player.actionAtItemEnd = .pause
+        videoLayer.player = player
+        videoLayer.videoGravity = .resizeAspect
+        videoLayer.backgroundColor = .black
+        videoLayer.opacity = 0
+        view.layer!.addSublayer(videoLayer)
         super.init()
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        // A video under windows that cover the whole display is paused, which saves its decoding.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(occlusionChanged),
+            name: NSWindow.didChangeOcclusionStateNotification, object: window)
         let timer = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in
             self?.tick()
         }
@@ -466,6 +499,7 @@ final class Wall: NSObject {
     }
 
     func tick() {
+        defer { updateVideo() }
         guard qobuzRunning() else {
             playerStamp = nil
             return hide("hidden: Qobuz is not running")
@@ -474,7 +508,9 @@ final class Wall: NSObject {
             .modificationDate] as? Date
         if stamp != playerStamp {
             playerStamp = stamp
-            wantedTrack = currentTrackID()
+            queued = queuedTrackIDs(ahead: preparedAhead)
+            wantedTrack = queued.first
+            sample = positionSample()
         }
         guard let wanted = wantedTrack else { return hide("hidden: Qobuz has no track") }
         if wanted == shownTrack {
@@ -515,6 +551,119 @@ final class Wall: NSObject {
         if cover != nil, wantedTrack == shownTrack, qobuzRunning() { redraw(fade: false) }
     }
 
+    @objc func occlusionChanged() { syncVideo() }
+
+    func updateVideo() {
+        guard window.isVisible, qobuzRunning(), let track = wantedTrack, ytdlp != nil else {
+            return hideVideo(unload: true)
+        }
+        for id in queued where !settled.contains(id) && id != preparing {
+            if savedMatch(id) != nil {
+                settled.insert(id)
+                unprepared.remove(id)
+            } else if Date() >= retryAt[id] ?? .distantPast {
+                unprepared.insert(id)
+            }
+        }
+        prepareNext()
+        if videoTrack != track {
+            hideVideo()
+            videoTrack = track
+            match = nil
+            // The last track's video fades out before this one's is loaded in its place.
+            loadAfter = Date().addingTimeInterval(fadeDuration)
+        }
+        if match == nil {
+            guard Date() >= loadAfter, let found = savedMatch(track) else {
+                settled.remove(track)
+                return hideVideo()
+            }
+            match = found
+            if let id = found.video {
+                try? FileManager.default.setAttributes(
+                    [.modificationDate: Date()], ofItemAtPath: videoFile(id))
+                player.replaceCurrentItem(with: AVPlayerItem(url: URL(fileURLWithPath: videoFile(id))))
+                note("track \(track), video \(id) \"\(found.title ?? "")\"")
+            } else {
+                player.replaceCurrentItem(with: nil)
+            }
+            syncedAt = .distantPast
+        }
+        syncVideo()
+    }
+
+    func prepareNext() {
+        unprepared.formIntersection(queued)
+        guard preparing == nil, let id = queued.first(where: unprepared.contains) else { return }
+        preparing = id
+        unprepared.remove(id)
+        let height = externalScreen().map { Int($0.frame.height * $0.backingScaleFactor) } ?? 1440
+        videoQueue.async {
+            let known = track(id)
+            let found = known.flatMap { findVideo(for: $0, height: height) }
+            if let found { save(found, for: id) }
+            DispatchQueue.main.async {
+                self.preparing = nil
+                if found == nil {
+                    // A track Qobuz has not cached yet is there soon; YouTube may take longer.
+                    self.retryAt[id] = Date().addingTimeInterval(known == nil ? 20 : 300)
+                    if known == nil { self.note("track \(id) is not in Qobuz's database yet") }
+                }
+                self.updateVideo()
+            }
+        }
+    }
+
+    // Keeps the video at the place Qobuz plays, shifted by how the video is cut, and shows the
+    // cover where the video has no picture for that part of the track.
+    func syncVideo() {
+        guard let match, match.video != nil, let item = player.currentItem,
+            item.status == .readyToPlay, let sample
+        else { return hideVideo() }
+        let clock = qobuzClock(sample, statusChanges())
+        let target = clock.seconds + match.alignment.offset(at: clock.seconds)
+        let length = item.duration.seconds
+        guard target >= 0, !length.isFinite || target < length - 0.5 else { return hideVideo() }
+        if !clock.playing || !window.occlusionState.contains(.visible) {
+            if player.rate != 0 { player.pause() }
+            if abs(player.currentTime().seconds - target) > 0.1 {
+                player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                            toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+        } else {
+            let drift = player.currentTime().seconds - target
+            if player.rate == 0 || (abs(drift) > 0.15 && Date().timeIntervalSince(syncedAt) > 3) {
+                if player.rate != 0 { say(String(format: "video was %+.2f s off; synced again", drift)) }
+                // A start a moment ahead gives the player time to have the frame ready.
+                let lead = 0.3
+                let host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()),
+                                     CMTime(seconds: lead, preferredTimescale: 1_000_000))
+                player.setRate(1, time: CMTime(seconds: target + lead, preferredTimescale: 600),
+                               atHostTime: host)
+                syncedAt = Date()
+            }
+        }
+        if videoLayer.isReadyForDisplay { setVideoOpacity(1) }
+    }
+
+    func hideVideo(unload: Bool = false) {
+        setVideoOpacity(0)
+        if player.rate != 0 { player.pause() }
+        if unload, player.currentItem != nil {
+            player.replaceCurrentItem(with: nil)
+            videoTrack = nil
+            match = nil
+        }
+    }
+
+    func setVideoOpacity(_ opacity: Float) {
+        guard videoLayer.opacity != opacity else { return }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(fadeDuration)
+        videoLayer.opacity = opacity
+        CATransaction.commit()
+    }
+
     func redraw(fade: Bool) {
         guard let cover else { return }
         guard let screen = externalScreen() else { return hide("hidden: no external display") }
@@ -534,6 +683,10 @@ final class Wall: NSObject {
         window.setFrame(frame, display: false)
         layer.contentsScale = scale
         layer.contents = picture
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoLayer.frame = layer.bounds
+        CATransaction.commit()
         window.orderFront(nil)
     }
 }
@@ -554,6 +707,23 @@ func check() {
     print("Qobuz cover: \(coverURL(album.id)?.absoluteString ?? "no address")")
     let cached = FileManager.default.fileExists(atPath: cacheDir + "/\(album.id).jpg")
     print("Cached: \(cached ? "yes" : "no")")
+    if let sample = positionSample() {
+        let clock = qobuzClock(sample, statusChanges())
+        print(String(format: "Position: %.1f s, %@", clock.seconds,
+                     clock.playing ? "playing" : "paused"))
+    }
+    print("yt-dlp: \(ytdlp ?? "not found")")
+    if let match = savedMatch(track) {
+        if let video = match.video {
+            let leads = match.offsets.map { String(format: "%+.2f s", $0) }.joined(separator: ", ")
+            print("Video: https://www.youtube.com/watch?v=\(video) \"\(match.title ?? "")\", "
+                  + "\(match.note), video leads by \(leads)")
+        } else {
+            print("Video: none, \(match.note)")
+        }
+    } else {
+        print("Video: not looked for yet")
+    }
     if let screen = externalScreen() {
         print("Display: \(screen.localizedName), \(Int(screen.frame.width)) x "
               + "\(Int(screen.frame.height)) points at scale \(Int(screen.backingScaleFactor))")
@@ -590,6 +760,45 @@ if args.contains("--check") {
 }
 if let i = args.firstIndex(of: "--render"), i + 1 < args.count {
     exit(renderCurrent(to: args[i + 1]) ? 0 : 1)
+}
+// Looks for the video of the playing track, or of the Qobuz track id given, and keeps it.
+if let i = args.firstIndex(of: "--find-video") {
+    guard let id = i + 1 < args.count ? Int(args[i + 1]) : currentTrackID(), let found = track(id)
+    else {
+        print("no such track in Qobuz's database")
+        exit(1)
+    }
+    let height = externalScreen().map { Int($0.frame.height * $0.backingScaleFactor) } ?? 1440
+    guard let match = findVideo(for: found, height: height) else {
+        print("could not ask YouTube")
+        exit(1)
+    }
+    save(match, for: id)
+    print(match.video.map { "video \($0): \(match.note)" } ?? "no video: \(match.note)")
+    exit(0)
+}
+// Prints how the audio of a video lines up with the track's, from two audio files.
+if let i = args.firstIndex(of: "--align"), i + 2 < args.count {
+    guard let a = monoSamples(args[i + 1]).map(onsets),
+        let b = monoSamples(args[i + 2]).map(onsets)
+    else {
+        print("could not read the audio")
+        exit(1)
+    }
+    let started = Date()
+    guard let alignment = align(track: a, video: b) else {
+        print("too short to line up")
+        exit(1)
+    }
+    if alignment.offsets.isEmpty { print("no part of the track found in the video") }
+    print(String(format: "matched %.0f%%, mean score %.3f, %@, in %.2f s",
+                 alignment.matched * 100, alignment.meanScore,
+                 trusted(alignment) ? "trusted" : "not trusted",
+                 Date().timeIntervalSince(started)))
+    for (start, offset) in zip(alignment.starts, alignment.offsets) {
+        print(String(format: "from %6.1f s of the track: video leads by %+.2f s", start, offset))
+    }
+    exit(0)
 }
 app.setActivationPolicy(.accessory)
 pruneCache()

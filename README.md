@@ -1,9 +1,10 @@
 # qobuz-cover-wall
 
 Shows the cover of the track the Qobuz desktop app plays across a Mac's external display, on a
-gradient taken from the cover like the one in Qobuz's own full-screen player. It sits where the
-wallpaper is, so every window on that display covers it, and you see it whenever the display is
-otherwise empty.
+gradient taken from the cover like the one in Qobuz's own full-screen player. When the track has
+an official music video on YouTube, the video plays there instead, muted and in time with what
+Qobuz plays. It sits where the wallpaper is, so every window on that display covers it, and you
+see it whenever the display is otherwise empty.
 
 ## How it works
 
@@ -33,9 +34,43 @@ otherwise empty.
 - It checks the queue file once a second. It hides when Qobuz is not running, when Qobuz has no
   track or when no external display is connected. While Qobuz is paused the cover stays.
 
+### Music videos
+
+- For the playing track and the next three in the queue, one at a time and the playing one first,
+  the helper searches YouTube with `yt-dlp` for the track's official music video. A video counts
+  when it is on the artist's own channel, a VEVO channel or another channel YouTube has verified,
+  its title names the artist and the track's title and version and says official video (or the
+  channel is VEVO's), and its title has no word such as lyric, audio, visualizer, live or remix
+  that the track's own title lacks.
+- It then checks that the video holds the same recording. It downloads the sound of the album
+  version from YouTube, found by the track's ISRC, and the sound of the video, and lines up their
+  beats in 15 second windows. A video is kept when at least 60% of the windows match and at most
+  five cuts are needed. A cut is where the video differs from the album version, such as an intro
+  or a skit before the song goes on, and the helper notes how far the video is ahead of the track
+  after each one. The Shelter video by Porter Robinson and Madeon is 49.2 seconds ahead of the
+  track until 189.4 seconds into it and 68.4 seconds ahead from there.
+- It downloads the picture only, at up to the display's height, in AV1 where the Mac decodes AV1
+  in hardware and H.264 otherwise. It keeps up to 3 GB of videos in
+  `~/Library/Caches/qobuz-cover-wall/videos`, dropping the one played longest ago first, and what it
+  found for each track in `matches`. A track with no video is searched again after 30 days.
+  Finding and checking a video took 33 to 37 seconds per track in testing, and a search with no
+  official video about 3 seconds.
+- The video plays muted where the cover was, from the position Qobuz writes to `player-0.json`
+  about every 10 seconds and the play and pause lines in Qobuz's log. It is moved back in step when
+  it is more than 0.15 seconds off. Where the video has no picture for that part of the track, such
+  as after it ends, the cover shows. It stops while windows cover the whole display.
+
 ## Install
 
-It needs Xcode or its command line tools, for `swiftc`. Clone the repository into `~/Projects`:
+It needs Xcode or its command line tools, for `swiftc`. For the music videos it needs `yt-dlp`,
+which Homebrew installs with Deno, the JavaScript runtime yt-dlp uses for YouTube. Without
+`yt-dlp` the helper shows the covers alone.
+
+```zsh
+brew install yt-dlp
+```
+
+Clone the repository into `~/Projects`:
 
 ```zsh
 git clone https://github.com/zululima/qobuz-cover-wall ~/Projects/qobuz-cover-wall
@@ -59,10 +94,14 @@ tail -f ~/Library/Logs/qobuz-cover-wall.log
 ```
 
 `--render <file>` writes the picture it would show for the playing track to a PNG file.
+`--find-video [track id]` looks for the video of the playing track, or of the Qobuz track id
+given, and keeps what it found. `--align <track audio> <video audio>` prints how two audio files
+line up.
 
 ## Uninstall
 
-The uninstall script stops the LaunchAgent and removes the binary and the cached covers.
+The uninstall script stops the LaunchAgent and removes the binary and the cached covers and
+videos.
 
 ```zsh
 ~/Projects/qobuz-cover-wall/uninstall.sh
@@ -80,6 +119,17 @@ The uninstall script stops the LaunchAgent and removes the binary and the cached
   five. Past that limit, or without a connection to Apple, the display shows Qobuz's cover and the
   helper asks Apple again the next time the album plays.
 - Only the first external display gets the cover.
+- The videos depend on `yt-dlp` keeping up with YouTube whenever YouTube changes how it serves
+  videos. Until `brew upgrade yt-dlp` brings a fix, searches or downloads fail and the covers
+  show.
+- Qobuz writes the position only about every 10 seconds and logs no seeks, so after a jump within
+  a track the video follows within about 10 seconds.
+- An artist's own upload that does not say official video in its title is passed over, since
+  most such uploads are visualizers. NIHILISM BEGINS AT HOME and LOL OK by MUST DIE! have uploads
+  like that and get the covers.
+- Qobuz caches a queued track's details about two tracks ahead, so the third track ahead is
+  prepared once Qobuz has cached it.
+- The delay of the sound output, such as over Bluetooth, is not taken into account.
 
 ## Licence
 
