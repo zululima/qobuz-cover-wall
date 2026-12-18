@@ -7,6 +7,10 @@ Build and self-check, which changes nothing:
 Render the picture for the playing track without touching the screen:
 `build/qobuz-cover-wall --render <file.png>`, then open the PNG with Read.
 
+The Bash tool's sandbox blocks the helper's own downloads, since URLSession ignores the sandbox's
+proxy: `--check` and `--render` reach Apple and Qobuz only when run outside it. Apple's search
+allows about 20 requests a minute, so a test over many albums waits 4 seconds between them.
+
 Install or reinstall the LaunchAgent `local.qobuz-cover-wall`: `~/Projects/qobuz-cover-wall/install.sh`.
 Logs: `~/Library/Logs/qobuz-cover-wall.log`. The display it draws on is `screencapture -x -D 2`
 while the MacBook's own display is the main one.

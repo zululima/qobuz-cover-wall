@@ -18,6 +18,8 @@ let fadeDuration: CFTimeInterval = 0.8
 let topSaturation: Float = 0.3
 let topLightness: ClosedRange<Float> = 0.25...0.53
 let bottomGrey: Float = 0x18
+let appleCoverSize = 3000
+let storefront = (Locale.current.region?.identifier ?? "US").lowercased()
 
 func say(_ message: String) {
     let stamp = ISO8601DateFormatter.string(
@@ -43,8 +45,19 @@ func currentTrackID() -> Int? {
     return items[index]["trackId"] as? Int
 }
 
+struct Album {
+    let id: String
+    let title: String
+    let version: String
+    // The album's artist where Qobuz cached one, then the track's.
+    let artists: [String]
+    // 0 and "" where Qobuz cached none, as it does for about half of L_Track.
+    let tracks: Int
+    let date: String
+}
+
 // Qobuz caches each track it plays in L_Track and keeps favourite tracks in Collection_Item.
-func albumID(of track: Int) -> String? {
+func album(of track: Int) -> Album? {
     var db: OpaquePointer?
     defer { sqlite3_close(db) }
     guard sqlite3_open_v2(databaseFile, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
@@ -52,17 +65,32 @@ func albumID(of track: Int) -> String? {
     }
     sqlite3_busy_timeout(db, 500)
     for sql in [
-        "SELECT album_id FROM L_Track WHERE track_id = ?1",
-        "SELECT release_id FROM Collection_Item WHERE item_type = 'track' AND item_id = ?1",
+        """
+        SELECT album_id, json_extract(data, '$.album.title'), json_extract(data, '$.album.version'),
+          json_extract(data, '$.album.artist.name'), json_extract(data, '$.performer.name'),
+          json_extract(data, '$.album.tracks_count'),
+          json_extract(data, '$.album.release_date_original')
+        FROM L_Track WHERE track_id = ?1
+        """,
+        """
+        SELECT release_id, release_name, release_version, NULL, trim(artists_names), NULL, NULL
+        FROM Collection_Item WHERE item_type = 'track' AND item_id = ?1
+        """,
     ] {
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { continue }
         sqlite3_bind_int64(statement, 1, Int64(track))
-        if sqlite3_step(statement) == SQLITE_ROW, let text = sqlite3_column_text(statement, 0) {
-            let id = String(cString: text)
-            if !id.isEmpty { return id }
+        guard sqlite3_step(statement) == SQLITE_ROW else { continue }
+        func text(_ column: Int32) -> String {
+            sqlite3_column_text(statement, column).map { String(cString: $0) } ?? ""
         }
+        let id = text(0)
+        if id.isEmpty { continue }
+        return Album(
+            id: id, title: text(1), version: text(2),
+            artists: [text(3), text(4)].filter { !$0.isEmpty && $0 != "Unknown" },
+            tracks: Int(sqlite3_column_int64(statement, 5)), date: text(6))
     }
     return nil
 }
@@ -85,16 +113,18 @@ func image(atPath path: String) -> CGImage? {
     FileManager.default.contents(atPath: path).flatMap(image(from:))
 }
 
-func download(_ url: URL) -> Data? {
-    var result: Data?
+func fetch(_ url: URL) -> (data: Data?, response: HTTPURLResponse?) {
+    var result: (Data?, HTTPURLResponse?) = (nil, nil)
     let done = DispatchSemaphore(value: 0)
     var request = URLRequest(url: url)
     request.timeoutInterval = 15
     URLSession(configuration: .ephemeral).dataTask(with: request) { data, response, error in
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let response = response as? HTTPURLResponse
+        let status = response?.statusCode ?? 0
         if status == 200 {
-            result = data
+            result = (data, response)
         } else {
+            result = (nil, response)
             say("could not download \(url): \(error?.localizedDescription ?? "status \(status)")")
         }
         done.signal()
@@ -103,20 +133,169 @@ func download(_ url: URL) -> Data? {
     return result
 }
 
+func download(_ url: URL) -> Data? { fetch(url).data }
+
+// Apple allows about 20 searches a minute: https://performance-partners.apple.com/search-api
+var appleQuietUntil = Date.distantPast
+
+// nil when Apple could not be asked, [] when it found nothing.
+func itunes(_ endpoint: String, _ query: [(String, String)]) -> [[String: Any]]? {
+    guard Date() >= appleQuietUntil else { return nil }
+    var parts = URLComponents(string: "https://itunes.apple.com/\(endpoint)")!
+    parts.queryItems = (query + [("country", storefront)]).map {
+        URLQueryItem(name: $0.0, value: $0.1)
+    }
+    // Apple reads a + left in the query as a space.
+    parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(
+        of: "+", with: "%2B")
+    let (data, response) = fetch(parts.url!)
+    if let response, [403, 429].contains(response.statusCode) {
+        let wait = response.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 60
+        appleQuietUntil = Date().addingTimeInterval(wait)
+    }
+    guard let data, let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return nil }
+    return root["results"] as? [[String: Any]] ?? []
+}
+
+// Lowercase words without accents, so Qobuz's "Bangarang EP" starts with Apple's "Bangarang".
+func words(_ text: String) -> [String] {
+    text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+}
+
+func score(_ result: [String: Any], for album: Album) -> Int? {
+    guard result["wrapperType"] as? String == "collection",
+        var name = result["collectionName"] as? String,
+        let artist = result["artistName"] as? String
+    else { return nil }
+    let theirs = words(artist).joined()
+    guard
+        album.artists.contains(where: {
+            let ours = words($0).joined()
+            return !ours.isEmpty && !theirs.isEmpty
+                && (theirs.contains(ours) || ours.contains(theirs))
+        })
+    else { return nil }
+    for suffix in [" - Single", " - EP"] where name.hasSuffix(suffix) {
+        name.removeLast(suffix.count)
+    }
+    let apple = words(name), title = words(album.title)
+    guard !apple.isEmpty, !title.isEmpty else { return nil }
+    var points: Int
+    if apple == words(album.title + " " + album.version) {
+        points = 4
+    } else if apple == title {
+        points = 3
+    } else if apple.starts(with: title) || title.starts(with: apple) {
+        points = 1
+    } else {
+        return nil
+    }
+    if album.tracks > 0, result["trackCount"] as? Int == album.tracks { points += 2 }
+    if !album.date.isEmpty, (result["releaseDate"] as? String)?.hasPrefix(album.date) == true {
+        points += 2
+    }
+    return points
+}
+
+func artwork(_ result: [String: Any]) -> URL? {
+    guard let small = result["artworkUrl100"] as? String, let url = URL(string: small) else {
+        return nil
+    }
+    // Apple sends a cover at the size asked for, or at its own size when that is smaller.
+    return url.deletingLastPathComponent().appendingPathComponent(
+        "\(appleCoverSize)x\(appleCoverSize)bb.jpg")
+}
+
+func bestArtwork(_ results: [[String: Any]], _ album: Album) -> URL? {
+    let scored = results.compactMap { result in score(result, for: album).map { (result, $0) } }
+    return scored.max { $0.1 < $1.1 }.flatMap { artwork($0.0) }
+}
+
+enum AppleCover {
+    case found(URL)
+    case missing
+    case unasked
+}
+
+// The iTunes Search API takes no ISRC and Qobuz keeps no barcode, so the album is found by its
+// title and artist. An album id of digits only is its barcode, which Apple looks up directly.
+func appleCover(_ album: Album) -> AppleCover {
+    if album.id.allSatisfy({ $0.isASCII && $0.isNumber }) {
+        guard let results = itunes("lookup", [("upc", album.id), ("entity", "album")]) else {
+            return .unasked
+        }
+        if let hit = results.first(where: { $0["wrapperType"] as? String == "collection" }),
+            let url = artwork(hit)
+        {
+            return .found(url)
+        }
+    }
+    guard
+        let byTitle = itunes(
+            "search",
+            [("term", album.title), ("entity", "album"), ("attribute", "albumTerm"),
+             ("limit", "50")])
+    else { return .unasked }
+    if let url = bestArtwork(byTitle, album) { return .found(url) }
+    // The title search ranks by popularity, so an artist's lesser albums are only in their list.
+    guard let artist = album.artists.first,
+        let people = itunes(
+            "search",
+            [("term", artist), ("entity", "musicArtist"), ("attribute", "artistTerm"),
+             ("limit", "5")])
+    else { return .unasked }
+    let namesakes = people.filter { words($0["artistName"] as? String ?? "") == words(artist) }
+    for person in namesakes.prefix(2) {
+        guard let id = person["artistId"] as? Int else { continue }
+        guard
+            let albums = itunes(
+                "lookup", [("id", String(id)), ("entity", "album"), ("limit", "200")])
+        else { return .unasked }
+        if let url = bestArtwork(albums, album) { return .found(url) }
+    }
+    return .missing
+}
+
 // Blocks, so the wall calls it off the main thread.
-func fetchCover(_ album: String) -> CGImage? {
-    let cached = cacheDir + "/\(album).jpg"
+func fetchCover(_ album: Album) -> CGImage? {
+    let cached = cacheDir + "/\(album.id).jpg"
     if let cover = image(atPath: cached) {
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: cached)
         return cover
     }
-    if let url = coverURL(album), let data = download(url), let cover = image(from: data) {
+    var best: (data: Data, image: CGImage, from: String)?
+    var settled = true
+    switch appleCover(album) {
+    case .found(let url):
+        if let data = download(url), let cover = image(from: data) {
+            best = (data, cover, "Apple")
+        } else {
+            settled = false
+        }
+    case .missing:
+        break
+    case .unasked:
+        settled = false
+    }
+    if (best?.image.width ?? 0) < appleCoverSize, let url = coverURL(album.id),
+        let data = download(url), let cover = image(from: data),
+        cover.width > (best?.image.width ?? 0)
+    {
+        best = (data, cover, "Qobuz")
+    }
+    guard let best else {
+        return image(atPath: qobuzDir + "/tmp/Assets/\(album.id)/large_cover.png")
+    }
+    say("cover of album \(album.id) from \(best.from), \(best.image.width) px")
+    // Qobuz's cover is not kept while Apple could not be asked, so the next play asks again.
+    if settled {
         try? FileManager.default.createDirectory(
             atPath: cacheDir, withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: cached, contents: data)
-        return cover
+        FileManager.default.createFile(atPath: cached, contents: best.data)
     }
-    return image(atPath: qobuzDir + "/tmp/Assets/\(album)/large_cover.png")
+    return best.image
 }
 
 func pruneCache() {
@@ -303,19 +482,19 @@ final class Wall: NSObject {
             return
         }
         guard loadingTrack == nil, Date() >= nextTry else { return }
-        guard let album = albumID(of: wanted) else {
+        guard let album = album(of: wanted) else {
             nextTry = Date().addingTimeInterval(2)
             return note("track \(wanted) has no album in Qobuz's database yet")
         }
-        if album == shownAlbum, cover != nil {
+        if album.id == shownAlbum, cover != nil {
             shownTrack = wanted
             if !window.isVisible { redraw(fade: false) }
-            return note("track \(wanted), album \(album)")
+            return note("track \(wanted), album \(album.id)")
         }
         loadingTrack = wanted
         DispatchQueue.global(qos: .utility).async {
             let image = fetchCover(album)
-            DispatchQueue.main.async { self.loaded(image, track: wanted, album: album) }
+            DispatchQueue.main.async { self.loaded(image, track: wanted, album: album.id) }
         }
     }
 
@@ -363,12 +542,17 @@ func check() {
     print("Qobuz running: \(qobuzRunning() ? "yes" : "no")")
     guard let track = currentTrackID() else { return print("Track: none in \(playerFile)") }
     print("Track: \(track)")
-    guard let album = albumID(of: track) else {
+    guard let album = album(of: track) else {
         return print("Album: not in Qobuz's database")
     }
-    print("Album: \(album)")
-    print("Cover: \(coverURL(album)?.absoluteString ?? "no address")")
-    let cached = FileManager.default.fileExists(atPath: cacheDir + "/\(album).jpg")
+    print("Album: \(album.id), \(album.title) by \(album.artists.first ?? "no artist")")
+    switch appleCover(album) {
+    case .found(let url): print("Apple cover: \(url.absoluteString)")
+    case .missing: print("Apple cover: none found")
+    case .unasked: print("Apple cover: could not ask Apple")
+    }
+    print("Qobuz cover: \(coverURL(album.id)?.absoluteString ?? "no address")")
+    let cached = FileManager.default.fileExists(atPath: cacheDir + "/\(album.id).jpg")
     print("Cached: \(cached ? "yes" : "no")")
     if let screen = externalScreen() {
         print("Display: \(screen.localizedName), \(Int(screen.frame.width)) x "
@@ -379,7 +563,7 @@ func check() {
 }
 
 func renderCurrent(to path: String) -> Bool {
-    guard let track = currentTrackID(), let album = albumID(of: track),
+    guard let track = currentTrackID(), let album = album(of: track),
         let cover = fetchCover(album)
     else {
         say("no cover for the current track")
