@@ -21,7 +21,7 @@ otherwise empty.
 - When Apple has no match, or Apple's cover is under 3000 pixels and Qobuz's is larger, it takes
   the `_max` size of Qobuz's image server, between 800 and 5000 pixels depending on the album,
   where the app itself shows at most 600. It keeps the last 200 covers in
-  `~/Library/Caches/qobuz-cover-wall`, about 3 MB each from Apple, and without a network it uses
+  `~/Library/Caches/qobuz-cover-wall`, up to 4 MB each from Apple, and without a network it uses
   the 600 pixel copy Qobuz keeps on disk.
 - It draws the cover centred at 80% of the display's height. The gradient runs from a muted shade
   of the cover's most common colour at the top, at most 0.3 saturation and 0.53 lightness, to
