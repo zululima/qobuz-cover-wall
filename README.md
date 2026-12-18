@@ -23,7 +23,7 @@ otherwise empty.
   where the app itself shows at most 600. It keeps the last 200 covers in
   `~/Library/Caches/qobuz-cover-wall`, up to 4 MB each from Apple, and without a network it uses
   the 600 pixel copy Qobuz keeps on disk.
-- It draws the cover centred at 80% of the display's height. The gradient runs from a muted shade
+- It draws the cover centred at the display's full height. The gradient runs from a muted shade
   of the cover's most common colour at the top, at most 0.3 saturation and 0.53 lightness, to
   `#181818` at the bottom. For WannaCry by Ninajirachi that gives `#6385ab` at the top, where
   Qobuz's full-screen player shows `#6588aa`.

@@ -10,7 +10,7 @@ let databaseFile = qobuzDir + "/qobuz.db"
 let cacheDir = NSHomeDirectory() + "/Library/Caches/qobuz-cover-wall"
 let keptCovers = 200
 let pollInterval: TimeInterval = 1
-let coverShare: CGFloat = 0.8
+let coverShare: CGFloat = 1
 let fadeDuration: CFTimeInterval = 0.8
 // Qobuz's full-screen player fades from a muted shade of the cover's main colour at the top to
 // this grey at the bottom, in a straight line. For WannaCry it showed #6588aa: hue 210, saturation
