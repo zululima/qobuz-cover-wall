@@ -606,8 +606,11 @@ final class Wall: NSObject {
                 self.preparing = nil
                 if found == nil {
                     // A track Qobuz has not cached yet is there soon; YouTube may take longer.
+                    let firstTry = self.retryAt[id] == nil
                     self.retryAt[id] = Date().addingTimeInterval(known == nil ? 20 : 300)
-                    if known == nil { self.note("track \(id) is not in Qobuz's database yet") }
+                    if known == nil, firstTry {
+                        self.note("track \(id) is not in Qobuz's database yet")
+                    }
                 }
                 self.updateVideo()
             }
