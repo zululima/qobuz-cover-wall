@@ -80,7 +80,7 @@ Then run the install script. It builds the binary into `~/.local/bin/qobuz-cover
 the LaunchAgent `local.qobuz-cover-wall`, which runs at every login. macOS asks for no permissions.
 
 ```zsh
-~/Projects/qobuz-cover-wall/install.sh
+~/Projects/qobuz-cover-wall/src/install.sh
 ```
 
 ## Check it
@@ -104,7 +104,7 @@ The uninstall script stops the LaunchAgent and removes the binary and the cached
 videos.
 
 ```zsh
-~/Projects/qobuz-cover-wall/uninstall.sh
+~/Projects/qobuz-cover-wall/src/uninstall.sh
 ```
 
 ## Limits
@@ -134,4 +134,4 @@ videos.
 ## Licence
 
 The code is under the [GNU Affero General Public License 3.0 or later](LICENSE). This README and
-`CLAUDE.md` are under [Creative Commons Attribution-ShareAlike 4.0](LICENSE-PROSE).
+`src/CLAUDE.md` are under [Creative Commons Attribution-ShareAlike 4.0](LICENSE-PROSE).

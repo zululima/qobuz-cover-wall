@@ -2,10 +2,10 @@
 
 Build and self-check, which changes nothing:
 
-    mkdir -p build && swiftc -O -o build/qobuz-cover-wall main.swift video.swift && build/qobuz-cover-wall --check
+    mkdir -p src/build && swiftc -O -o src/build/qobuz-cover-wall src/main.swift src/video.swift && src/build/qobuz-cover-wall --check
 
 Render the picture for the playing track without touching the screen:
-`build/qobuz-cover-wall --render <file.png>`, then open the PNG with Read.
+`src/build/qobuz-cover-wall --render <file.png>`, then open the PNG with Read.
 
 The Bash tool's sandbox blocks the helper's own downloads, since URLSession ignores the sandbox's
 proxy: `--check` and `--render` reach Apple and Qobuz only when run outside it. Apple's search
@@ -19,7 +19,7 @@ ffmpeg, and `--align` should report one cut at that place with the inserted leng
 Porter Robinson's Look at the Sky (411284087) and Cheerleader (279295184) have official videos;
 the remix Lionhearted (Arty Remix) (17960388) has none.
 
-Install or reinstall the LaunchAgent `local.qobuz-cover-wall`: `~/Projects/qobuz-cover-wall/install.sh`.
+Install or reinstall the LaunchAgent `local.qobuz-cover-wall`: `~/Projects/qobuz-cover-wall/src/install.sh`.
 Logs: `~/Library/Logs/qobuz-cover-wall.log`. The display it draws on is `screencapture -x -D 2`
 while the MacBook's own display is the main one.
 
